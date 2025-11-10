@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Analyzer MG v4.2</title>
+  <style>
+    :root{--bg:#0b0d10;--card:#14181d;--fg:#eaf0ff;--acc:#60a5fa;--good:#22c55e;--warn:#f59e0b;--bad:#ef4444}
+    *{box-sizing:border-box}
+    body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}
+    .wrap{max-width:1200px;margin:0 auto}
+    .card{background:var(--card);border-radius:12px;padding:24px;margin-bottom:20px;box-shadow:0 4px 20px rgba(0,0,0,.3)}
+    h1{font-size:26px;margin:0 0 16px;color:var(--acc)}
+    h2{font-size:20px;margin:24px 0 12px;color:var(--acc)}
+    input[type=file]{display:block;margin:16px 0;padding:16px;background:#1a1f27;border:2px dashed var(--acc);border-radius:8px;color:var(--fg);width:100%;font-size:15px;cursor:pointer}
+    button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:16px 32px;font:600 16px system-ui;cursor:pointer;width:100%}
+    button:hover{background:#3b82f6}
+    table{width:100%;border-collapse:collapse;margin:12px 0}
+    th,td{padding:10px;border-bottom:1px solid #2a3441;text-align:left;font-size:13px}
+    th{background:#1a1f27;font-weight:600}
+    .pill{display:inline-block;padding:4px 10px;border-radius:99px;font:700 12px system-ui}
+    .good{background:rgba(34,197,94,.15);color:#22c55e}
+    .warn{background:rgba(245,158,11,.15);color:#f59e0b}
+    .bad{background:rgba(239,68,68,.15);color:#ef4444}
+    .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin:20px 0}
+    .metric{background:#1a1f27;padding:16px;border-radius:8px}
+    .metric-val{font:700 28px system-ui;margin:8px 0}
+    .metric-label{font-size:11px;opacity:.7;text-transform:uppercase}
+    .alert{padding:14px;border-radius:8px;margin:16px 0}
+    .alert.info{background:rgba(96,165,250,.1);border-left:3px solid var(--acc)}
+    .alert.success{background:rgba(34,197,94,.1);border-left:3px solid var(--good)}
+    .alert.error{background:rgba(239,68,68,.1);border-left:3px solid var(--bad)}
+    .scroll{max-height:500px;overflow:auto;border:1px solid #2a3441;border-radius:8px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>🚀 Analyzer MG v4.2</h1>
+      <p style="opacity:.8">Análise de campanhas: sequências, status e métricas</p>
+      <input id="file" type="file" accept=".xlsx,.xls"/>
+      <button onclick="processar()">📊 PROCESSAR PLANILHA</button>
+      <div id="alert"></div>
+    </div>
+    <div id="results" style="display:none">
+      <div class="card">
+        <button onclick="exportar()" style="width:auto;display:inline-block">📥 Exportar Excel</button>
+        <h2>📈 Métricas</h2>
+        <div id="metrics" class="metrics"></div>
+      </div>
+      <div class="card">
+        <h2>🔵 Sequências Consecutivas</h2>
+        <div id="primary" class="scroll"></div>
+      </div>
+      <div class="card">
+        <h2>🟢 Status das Campanhas</h2>
+        <div id="secondary" class="scroll"></div>
+      </div>
+    </div>
+  </div>
+  
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script>
+    const BRL=n=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(n);
+    const PCT=n=>new Intl.NumberFormat('pt-BR',{style:'percent',minimumFractionDigits:1}).format(n);
+    const NUM=n=>new Intl.NumberFormat('pt-BR',{maximumFractionDigits:2}).format(n);
+    
+    let dados,prim,sec;
+    
+    function alerta(msg,tipo='info'){
+      document.getElementById('alert').innerHTML=`<div class="alert ${tipo}">${msg}</div>`;
+      setTimeout(()=>document.getElementById('alert').innerHTML='',tipo==='error'?8000:4000);
+    }
+    
+    function num(v){
+      if(!v&&v!==0)return 0;
+      if(typeof v==='number')return v;
+    }
+    
+    function parseData(v){
+      if(v instanceof Date)return v;
+      if(typeof v==='number'){
+        const d=XLSX.SSF.parse_date_code(v);
+        if(d)return new Date(d.y,d.m-1,d.d);
+      }
+      const p=new Date(v);
+      if(!isNaN(p))return new Date(p.getFullYear(),p.getMonth(),p.getDate());
+      return null;
+    }
+    
+    function iso(d){return d.toISOString().slice(0,10)}
+    function media(a){return a.length?soma(a)/a.length:0}
+    function diffDias(a,b){return Math.round((a-b)/86400000)}
+    function fmt(d){const dd=d.getDate().toString().padStart(2,'0'),mm=(d.getMonth()+1).toString().padStart(2,'0');return`${dd}/${mm}/${d.getFullYear()}`}
+    function uniq(a){return[...new Set(a)]}
+    function pill(s){const c=s.includes('Saudável')?'good':s.includes('Avaliar')?'warn':'bad';return`<span class="pill ${c}">${s}</span>`}
+    
+    async function processar(){
+      const f=document.getElementById('file').files[0];
+      if(!f)return alerta('❌ Selecione um arquivo!','error');
+      
+      alerta('⏳ Processando...','info');
+      
+      try{
+        const buf=await f.arrayBuffer();
+        const wb=XLSX.read(buf,{type:'array'});
+        const ws=wb.Sheets[wb.SheetNames[0]];
+        let raw=XLSX.utils.sheet_to_json(ws,{raw:false});
+        
+        if(!raw.length)throw new Error('Planilha vazia');
+        
+        const cols=Object.keys(raw[0]);
+        const cC=cols.find(c=>c.toLowerCase().includes('campanha'));
+        const cD=cols.find(c=>c.toLowerCase()==='data');
+        const cI=cols.find(c=>c.toLowerCase().includes('id')&&c.toLowerCase().includes('campanha'));
+        const cG=cols.find(c=>c.toLowerCase().includes('custo'));
+        const cH=cols.find(c=>c.toLowerCase().includes('ganho')&&!c.toLowerCase().includes('gasto'));
+        const cR=cols.find(c=>c.toLowerCase().includes('ganho')&&c.toLowerCase().includes('gasto'));
+        
+        
+        dados=raw.map(r=>({
+          campanha:r[cC],
+          id:String(r[cI]),
+          data:parseData(r[cD]),
+          custo:num(r[cG]),
+          ganho:num(r[cH]),
+          roas:num(r[cR])
+        })).filter(r=>r.data&&r.id);
+        
+        const seen=new Set();
+        dados=dados.filter(r=>{
+          const k=`${r.id}_${iso(r.data)}`;
+          if(seen.has(k))return false;
+          seen.add(k);
+          return true;
+        });
+        
+        calcular();
+        document.getElementById('results').style.display='block';
+        alerta(`✅ ${NUM(dados.length)} linhas processadas!`,'success');
+        
+      }catch(err){
+        alerta(`❌ ${err.message}`,'error');
+      }
+    }
+    
+    function calcular(){
+      const byId=agrupar(dados,d=>d.id);
+      
+      prim=[];
+      for(const[id,rows]of Object.entries(byId)){
+        rows.sort((a,b)=>a.data-b.data);
+        let grupos=[],g=[rows[0]];
+        
+        for(let i=1;i<rows.length;i++){
+          if(diffDias(rows[i].data,rows[i-1].data)===1)g.push(rows[i]);
+          else{grupos.push(g);g=[rows[i]]}
+        }
+        if(g.length)grupos.push(g);
+        
+        for(const grp of grupos){
+          const gs=soma(grp.map(r=>r.custo));
+          const gn=soma(grp.map(r=>r.ganho));
+          prim.push({
+            id,camp:rows[0].campanha,dias:grp.length,
+            roasM:media(grp.map(r=>r.roas)),
+            roasR:gs>0?(gn-gs)/gs:0,
+            gasto:gs,ganho:gn,
+            dMin:new Date(Math.min(...grp.map(r=>r.data))),
+            dMax:new Date(Math.max(...grp.map(r=>r.data)))
+          });
+        }
+      }
+      
+      sec=[];
+      for(const[id,rows]of Object.entries(byId)){
+        const tDias=uniq(rows.map(r=>iso(r.data))).length;
+        const gTotal=soma(rows.map(r=>r.custo));
+        const lim=-0.20;
+        const dBons=rows.filter(r=>r.roas>=lim).length;
+        const st=dBons>tDias/2?'🟢 Saudável':dBons===tDias/2?'🟡 Avaliar':'🔴 Crítica';
+        
+        sec.push({
+          id,camp:rows[0].campanha,tDias,dBons,gTotal,st,
+          roasM:media(rows.map(r=>r.roas))
+        });
+      }
+      sec.sort((a,b)=>{
+        const oA=a.st.includes('Saudável')?0:a.st.includes('Avaliar')?1:2;
+        const oB=b.st.includes('Saudável')?0:b.st.includes('Avaliar')?1:2;
+        return oA-oB;
+      });
+      
+      renderizar();
+    }
+    
+    function renderizar(){
+      const tGasto=soma(dados.map(r=>r.custo));
+      const tGanho=soma(dados.map(r=>r.ganho));
+      const rGeral=tGasto>0?(tGanho-tGasto)/tGasto:0;
+      const nCamps=Object.keys(agrupar(dados,d=>d.id)).length;
+      const sauds=sec.filter(r=>r.st.includes('Saudável')).length;
+      
+      document.getElementById('metrics').innerHTML=`
+        <div class="metric"><div class="metric-label">Gasto Total</div><div class="metric-val" style="color:var(--acc)">${BRL(tGasto)}</div></div>
+        <div class="metric"><div class="metric-label">Ganho Total</div><div class="metric-val" style="color:var(--good)">${BRL(tGanho)}</div></div>
+        <div class="metric"><div class="metric-label">ROAS Geral</div><div class="metric-val" style="color:var(--${rGeral>=0?'good':'bad'})">${PCT(rGeral)}</div></div>
+        <div class="metric"><div class="metric-label">Campanhas</div><div class="metric-val">${nCamps}</div></div>
+        <div class="metric"><div class="metric-label">Saudáveis</div><div class="metric-val" style="color:var(--good)">${sauds}</div></div>
+      `;
+      
+      document.getElementById('primary').innerHTML=`<table><thead><tr><th>#</th><th>ID</th><th>Dias</th><th>ROAS</th><th>Gasto</th><th>Período</th><th>Campanha</th></tr></thead><tbody>${prim.map((r,i)=>`<tr><td>${i+1}</td><td>${r.id}</td><td>${r.dias}</td><td>${PCT(r.roasM)}</td><td>${BRL(r.gasto)}</td><td>${fmt(r.dMin)} → ${fmt(r.dMax)}</td><td>${r.camp.slice(0,40)}</td></tr>`).join('')}</tbody></table>`;
+      
+      document.getElementById('secondary').innerHTML=`<table><thead><tr><th>#</th><th>ID</th><th>Status</th><th>Dias Bons</th><th>ROAS</th><th>Gasto</th><th>Campanha</th></tr></thead><tbody>${sec.map((r,i)=>`<tr><td>${i+1}</td><td>${r.id}</td><td>${pill(r.st)}</td><td>${r.dBons}/${r.tDias}</td><td>${PCT(r.roasM)}</td><td>${BRL(r.gTotal)}</td><td>${r.camp.slice(0,40)}</td></tr>`).join('')}</tbody></table>`;
+    }
+    
+    function exportar(){
+      const wb=XLSX.utils.book_new();
+      
+      XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(prim.map(r=>({
+        ID:r.id,Campanha:r.camp,Dias:r.dias,
+        'ROAS Médio':r.roasM,'ROAS Real':r.roasR,
+        Gasto:r.gasto,Ganho:r.ganho,
+        Início:fmt(r.dMin),Fim:fmt(r.dMax)
+      }))),'Primária');
+      
+      XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(sec.map(r=>({
+        ID:r.id,Campanha:r.camp,'Dias Totais':r.tDias,
+        'Dias Bons':r.dBons,Gasto:r.gTotal,
+        Status:r.st,ROAS:r.roasM
+      }))),'Secundária');
+      
+      XLSX.writeFile(wb,'Analise_MG.xlsx');
+      alerta('✅ Exportado!','success');
+    }
+  </script>
+</body>
+</html>
